@@ -30,9 +30,10 @@ export async function deleteDocument(docId) {
   return response.data;
 }
 
-export async function askQuestion(question, docId = null) {
+export async function askQuestion(question, docId = null, threadId = null) {
   const payload = { question };
   if (docId) payload.doc_id = docId;
+  if (threadId) payload.thread_id = threadId;
   const response = await api.post("/ask", payload);
   return response.data;
 }

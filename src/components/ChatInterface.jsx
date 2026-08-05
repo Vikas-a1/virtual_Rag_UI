@@ -68,6 +68,21 @@ function Message({ msg, msgIdx, onSpeak, onStopSpeak, isSpeaking, ttsSupported }
 
         {!isUser && msg.sourceChunks && <SourceChunks chunks={msg.sourceChunks} />}
 
+        {!isUser && !msg.error && (msg.confidence != null || msg.rewrittenQuery) && (
+          <div className="mt-1.5 flex flex-wrap gap-2 text-[11px] text-slate-500">
+            {msg.confidence != null && (
+              <span title="Answer grounding confidence">
+                Confidence {(Number(msg.confidence) * 100).toFixed(0)}%
+              </span>
+            )}
+            {msg.rewrittenQuery && (
+              <span className="truncate max-w-[220px]" title={msg.rewrittenQuery}>
+                Query: {msg.rewrittenQuery}
+              </span>
+            )}
+          </div>
+        )}
+
         {msg.error && (
           <div className="mt-1 flex items-center gap-1 text-xs text-red-400">
             <AlertCircle className="w-3 h-3" />
@@ -87,6 +102,7 @@ export default function ChatInterface({ selectedDocId, documents }) {
   const [interimText, setInterimText] = useState("");
   const [autoSpeak, setAutoSpeak] = useState(false);
   const [speakingMsgIdx, setSpeakingMsgIdx] = useState(null);
+  const [threadId, setThreadId] = useState(() => crypto.randomUUID());
 
   const bottomRef = useRef(null);
   const textareaRef = useRef(null);
@@ -118,6 +134,18 @@ export default function ChatInterface({ selectedDocId, documents }) {
     window.speechSynthesis?.cancel();
     setSpeakingMsgIdx(null);
   }, []);
+
+  const startNewThread = useCallback(() => {
+    stopSpeaking();
+    setThreadId(crypto.randomUUID());
+    setMessages([]);
+    prevMsgCountRef.current = 0;
+  }, [stopSpeaking]);
+
+  // New document context → new conversation thread
+  useEffect(() => {
+    startNewThread();
+  }, [selectedDocId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const speakText = useCallback((text, idx) => {
     if (!ttsSupported) return;
@@ -153,10 +181,20 @@ export default function ChatInterface({ selectedDocId, documents }) {
     setLoading(true);
 
     try {
-      const result = await askQuestion(text, selectedDocId);
+      const result = await askQuestion(text, selectedDocId, threadId);
+      if (result.thread_id && result.thread_id !== threadId) {
+        setThreadId(result.thread_id);
+      }
       setMessages((prev) => [
         ...prev,
-        { role: "assistant", content: result.answer, sourceChunks: result.source_chunks },
+        {
+          role: "assistant",
+          content: result.answer,
+          sourceChunks: result.source_chunks,
+          confidence: result.confidence,
+          rewrittenQuery: result.rewritten_query,
+          citations: result.citations,
+        },
       ]);
     } catch (err) {
       const msg = err.response?.data?.detail || "Something went wrong. Please try again.";
@@ -167,7 +205,7 @@ export default function ChatInterface({ selectedDocId, documents }) {
     } finally {
       setLoading(false);
     }
-  }, [loading, selectedDocId]);
+  }, [loading, selectedDocId, threadId]);
 
   // Keep a ref so recognition callbacks always call the latest version
   useEffect(() => {
@@ -268,6 +306,16 @@ export default function ChatInterface({ selectedDocId, documents }) {
         <span className="text-sm text-slate-400 flex-1">
           Asking against <span className="text-violet-300 font-medium">{contextLabel}</span>
         </span>
+
+        {messages.length > 0 && (
+          <button
+            onClick={startNewThread}
+            title="Start a new conversation thread"
+            className="text-xs px-2.5 py-1 rounded-full border border-slate-700 text-slate-500 hover:border-violet-600 hover:text-violet-300 transition-colors"
+          >
+            New chat
+          </button>
+        )}
 
         {/* Auto-speak toggle */}
         {ttsSupported && (
