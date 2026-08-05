@@ -3,7 +3,7 @@ import {
   Send, Loader2, Bot, User, ChevronDown, ChevronUp,
   AlertCircle, Sparkles, Mic, Volume2, VolumeX, Square,
 } from "lucide-react";
-import { askQuestion } from "../api";
+import { askQuestionStream } from "../api";
 
 function SourceChunks({ chunks }) {
   const [open, setOpen] = useState(false);
@@ -35,8 +35,35 @@ function SourceChunks({ chunks }) {
   );
 }
 
+function ThoughtsPanel({ thoughts, open, onToggle, streaming }) {
+  if (!thoughts || thoughts.length === 0) return null;
+  return (
+    <div className="mt-2 w-full">
+      <button
+        onClick={onToggle}
+        className="flex items-center gap-1.5 text-xs text-slate-500 hover:text-violet-400 transition-colors"
+      >
+        {open ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+        {streaming ? "Thinking…" : "Thoughts"}
+        <span className="text-slate-600">({thoughts.length})</span>
+      </button>
+      {open && (
+        <div className="mt-1.5 rounded-lg border border-slate-700/80 bg-slate-900/60 px-3 py-2 space-y-1.5 max-h-40 overflow-y-auto">
+          {thoughts.map((t, i) => (
+            <div key={i} className="text-[11px] text-slate-400 leading-snug flex gap-2">
+              <span className="text-violet-500/80 shrink-0 font-mono">{t.node}</span>
+              <span>{t.content}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function Message({ msg, msgIdx, onSpeak, onStopSpeak, isSpeaking, ttsSupported }) {
   const isUser = msg.role === "user";
+  const [thoughtsOpen, setThoughtsOpen] = useState(!!msg.streaming);
   return (
     <div className={`flex gap-3 ${isUser ? "flex-row-reverse" : "flex-row"}`}>
       <div className={`shrink-0 w-8 h-8 rounded-full flex items-center justify-center
@@ -44,16 +71,32 @@ function Message({ msg, msgIdx, onSpeak, onStopSpeak, isSpeaking, ttsSupported }
         {isUser ? <User className="w-4 h-4 text-white" /> : <Bot className="w-4 h-4 text-violet-300" />}
       </div>
       <div className={`max-w-[80%] ${isUser ? "items-end" : "items-start"} flex flex-col`}>
-        <div className={`rounded-2xl px-4 py-3 text-sm leading-relaxed
+        {!isUser && (
+          <ThoughtsPanel
+            thoughts={msg.thoughts}
+            open={thoughtsOpen || !!msg.streaming}
+            onToggle={() => setThoughtsOpen((v) => !v)}
+            streaming={!!msg.streaming}
+          />
+        )}
+
+        <div className={`rounded-2xl px-4 py-3 text-sm leading-relaxed mt-1
           ${isUser
             ? "bg-violet-600 text-white rounded-tr-sm"
             : "bg-slate-800 text-slate-100 rounded-tl-sm border border-slate-700"}`}
         >
-          {msg.content}
+          {msg.content || (msg.streaming ? (
+            <span className="text-slate-500 inline-flex items-center gap-2">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" /> Generating…
+            </span>
+          ) : null)}
+          {msg.streaming && msg.content ? (
+            <span className="inline-block w-1.5 h-3.5 ml-0.5 bg-violet-400 animate-pulse align-middle" />
+          ) : null}
         </div>
 
         {/* TTS button — only on assistant messages */}
-        {!isUser && ttsSupported && !msg.error && (
+        {!isUser && ttsSupported && !msg.error && !msg.streaming && msg.content && (
           <button
             onClick={isSpeaking ? onStopSpeak : () => onSpeak(msg.content, msgIdx)}
             className="mt-1.5 flex items-center gap-1 text-xs text-slate-500 hover:text-violet-400 transition-colors"
@@ -68,8 +111,13 @@ function Message({ msg, msgIdx, onSpeak, onStopSpeak, isSpeaking, ttsSupported }
 
         {!isUser && msg.sourceChunks && <SourceChunks chunks={msg.sourceChunks} />}
 
-        {!isUser && !msg.error && (msg.confidence != null || msg.rewrittenQuery) && (
+        {!isUser && !msg.error && !msg.streaming && (msg.confidence != null || msg.rewrittenQuery || msg.route) && (
           <div className="mt-1.5 flex flex-wrap gap-2 text-[11px] text-slate-500">
+            {msg.route && (
+              <span className="px-1.5 py-0.5 rounded border border-slate-700 text-slate-400">
+                {msg.route === "general" ? "general" : "documents"}
+              </span>
+            )}
             {msg.confidence != null && (
               <span title="Answer grounding confidence">
                 Confidence {(Number(msg.confidence) * 100).toFixed(0)}%
@@ -177,31 +225,79 @@ export default function ChatInterface({ selectedDocId, documents }) {
     const text = question.trim();
     if (!text || loading) return;
 
-    setMessages((prev) => [...prev, { role: "user", content: text }]);
+    setMessages((prev) => [
+      ...prev,
+      { role: "user", content: text },
+      { role: "assistant", content: "", thoughts: [], streaming: true },
+    ]);
     setLoading(true);
 
     try {
-      const result = await askQuestion(text, selectedDocId, threadId);
-      if (result.thread_id && result.thread_id !== threadId) {
-        setThreadId(result.thread_id);
-      }
-      setMessages((prev) => [
-        ...prev,
-        {
+      const result = await askQuestionStream(text, selectedDocId, threadId, (event) => {
+        if (event.type === "start" && event.thread_id) {
+          setThreadId(event.thread_id);
+        }
+        if (event.type === "thought") {
+          setMessages((prev) => {
+            const next = [...prev];
+            const last = { ...next[next.length - 1] };
+            if (last.role !== "assistant") return prev;
+            const thoughts = [...(last.thoughts || [])];
+            // Prefer latest status=end line per node; keep start lines as progress.
+            thoughts.push({ node: event.node, content: event.content });
+            last.thoughts = thoughts;
+            next[next.length - 1] = last;
+            return next;
+          });
+        }
+        if (event.type === "token") {
+          setMessages((prev) => {
+            const next = [...prev];
+            const last = { ...next[next.length - 1] };
+            if (last.role !== "assistant") return prev;
+            last.content = (last.content || "") + (event.content || "");
+            next[next.length - 1] = last;
+            return next;
+          });
+        }
+      });
+
+      if (result.thread_id) setThreadId(result.thread_id);
+      setMessages((prev) => {
+        const next = [...prev];
+        const last = { ...next[next.length - 1] };
+        next[next.length - 1] = {
+          ...last,
           role: "assistant",
-          content: result.answer,
+          content: result.answer || last.content || "",
           sourceChunks: result.source_chunks,
           confidence: result.confidence,
           rewrittenQuery: result.rewritten_query,
           citations: result.citations,
-        },
-      ]);
+          route: result.route,
+          streaming: false,
+        };
+        return next;
+      });
     } catch (err) {
-      const msg = err.response?.data?.detail || "Something went wrong. Please try again.";
-      setMessages((prev) => [
-        ...prev,
-        { role: "assistant", content: "Sorry, I encountered an error.", error: msg },
-      ]);
+      const msg = err.message || err.response?.data?.detail || "Something went wrong. Please try again.";
+      setMessages((prev) => {
+        const next = [...prev];
+        const last = next[next.length - 1];
+        if (last?.role === "assistant" && last.streaming) {
+          next[next.length - 1] = {
+            ...last,
+            content: last.content || "Sorry, I encountered an error.",
+            error: msg,
+            streaming: false,
+          };
+          return next;
+        }
+        return [
+          ...prev,
+          { role: "assistant", content: "Sorry, I encountered an error.", error: msg },
+        ];
+      });
     } finally {
       setLoading(false);
     }
@@ -386,7 +482,7 @@ export default function ChatInterface({ selectedDocId, documents }) {
           />
         ))}
 
-        {loading && (
+        {loading && !(messages.length && messages[messages.length - 1]?.streaming) && (
           <div className="flex gap-3">
             <div className="shrink-0 w-8 h-8 rounded-full bg-slate-700 flex items-center justify-center">
               <Bot className="w-4 h-4 text-violet-300" />
